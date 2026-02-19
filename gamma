@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# gamma - Generate presentations/docs via Gamma API v1.0
+# Usage: gamma <input_text> [options]
+#   gamma "3 reasons AI is transforming fintech" --format presentation --cards 5
+#   gamma "$(cat notes.md)" --format document --mode condense
+#   echo "my content" | gamma --format social
+
+set -euo pipefail
+
+API_KEY="${GAMMA_API_KEY:?Error: GAMMA_API_KEY environment variable is required}"
+BASE_URL="https://public-api.gamma.app/v1.0"
+
+# Defaults
+FORMAT="presentation"
+TEXT_MODE="generate"
+NUM_CARDS=10
+TEXT_AMOUNT="medium"
+EXPORT_AS=""
+ADDITIONAL=""
+INPUT_TEXT=""
+
+usage() {
+  cat <<'EOF'
+Usage: gamma [OPTIONS] <input_text>
+       echo "content" | gamma [OPTIONS]
+
+Generate presentations, documents, or social posts via the Gamma API.
+
+Options:
+  --format <type>      presentation|document|social|webpage (default: presentation)
+  --mode <mode>        generate|condense|preserve (default: generate)
+  --cards <n>          Number of cards/slides (default: 10)
+  --amount <level>     brief|medium|detailed|extensive (default: medium)
+  --export <type>      pdf|pptx (optional, downloads after generation)
+  --instructions <txt> Additional instructions for generation
+  --no-poll            Just return generation ID, don't wait for completion
+  -h, --help           Show this help
+
+Environment:
+  GAMMA_API_KEY        Required. Your Gamma API key (get one at gamma.app)
+
+Examples:
+  gamma "3 reasons AI is transforming fintech" --cards 5
+  gamma "$(cat notes.md)" --mode condense --format document
+  echo "quarterly results summary" | gamma --format presentation --cards 8
+  gamma "product launch" --instructions "Use blue and white color scheme"
+  gamma "team update" --export pdf
+EOF
+  exit 0
+}
+
+NO_POLL=false
+
+# Parse args
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --format)      FORMAT="$2"; shift 2 ;;
+    --mode)        TEXT_MODE="$2"; shift 2 ;;
+    --cards)       NUM_CARDS="$2"; shift 2 ;;
+    --amount)      TEXT_AMOUNT="$2"; shift 2 ;;
+    --export)      EXPORT_AS="$2"; shift 2 ;;
+    --instructions) ADDITIONAL="$2"; shift 2 ;;
+    --no-poll)     NO_POLL=true; shift ;;
+    -h|--help)     usage ;;
+    *)
+      if [[ -z "$INPUT_TEXT" ]]; then
+        INPUT_TEXT="$1"
+      else
+        INPUT_TEXT="$INPUT_TEXT $1"
+      fi
+      shift ;;
+  esac
+done
+
+# Read from stdin if no text provided
+if [[ -z "$INPUT_TEXT" ]]; then
+  if [[ ! -t 0 ]]; then
+    INPUT_TEXT="$(cat)"
+  else
+    echo "Error: No input text provided. Use --help for usage." >&2
+    exit 1
+  fi
+fi
+
+# Build JSON payload
+PAYLOAD=$(python3 -c "
+import json, sys
+payload = {
+    'inputText': sys.argv[1],
+    'format': sys.argv[2],
+    'textMode': sys.argv[3],
+    'numCards': int(sys.argv[4]),
+    'textOptions': {'amount': sys.argv[5]}
+}
+if sys.argv[6]:
+    payload['exportAs'] = sys.argv[6]
+if sys.argv[7]:
+    payload['additionalInstructions'] = sys.argv[7]
+print(json.dumps(payload))
+" "$INPUT_TEXT" "$FORMAT" "$TEXT_MODE" "$NUM_CARDS" "$TEXT_AMOUNT" "$EXPORT_AS" "$ADDITIONAL")
+
+echo "Generating ${FORMAT}..." >&2
+
+# Submit generation
+RESPONSE=$(curl -s -X POST "${BASE_URL}/generations" \
+  -H "X-API-KEY: ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD")
+
+GEN_ID=$(echo "$RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('generationId',''))" 2>/dev/null)
+
+if [[ -z "$GEN_ID" ]]; then
+  echo "Error: Failed to start generation" >&2
+  echo "$RESPONSE" >&2
+  exit 1
+fi
+
+echo "Generation ID: ${GEN_ID}" >&2
+
+if $NO_POLL; then
+  echo "$GEN_ID"
+  exit 0
+fi
+
+# Poll for completion
+echo "Polling for completion..." >&2
+MAX_WAIT=300
+ELAPSED=0
+
+while [[ $ELAPSED -lt $MAX_WAIT ]]; do
+  sleep 5
+  ELAPSED=$((ELAPSED + 5))
+
+  STATUS_RESPONSE=$(curl -s -X GET "${BASE_URL}/generations/${GEN_ID}" \
+    -H "X-API-KEY: ${API_KEY}" \
+    -H "Accept: application/json")
+
+  STATUS=$(echo "$STATUS_RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status',''))" 2>/dev/null)
+
+  if [[ "$STATUS" == "completed" ]]; then
+    GAMMA_URL=$(echo "$STATUS_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('gammaUrl',''))" 2>/dev/null)
+    CREDITS=$(echo "$STATUS_RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); c=d.get('credits',{}); print(f\"Credits used: {c.get('deducted','?')}, remaining: {c.get('remaining','?')}\")" 2>/dev/null)
+
+    echo "" >&2
+    echo "Done! ${CREDITS}" >&2
+    echo "$GAMMA_URL"
+
+    # If export was requested, check for export URL
+    if [[ -n "$EXPORT_AS" ]]; then
+      EXPORT_URL=$(echo "$STATUS_RESPONSE" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+url = d.get('exportUrl', d.get('pdfUrl', d.get('pptxUrl', '')))
+print(url)
+" 2>/dev/null)
+      if [[ -n "$EXPORT_URL" ]]; then
+        echo "Export: ${EXPORT_URL}" >&2
+      fi
+    fi
+    exit 0
+  elif [[ "$STATUS" == "error" || "$STATUS" == "failed" ]]; then
+    echo "Generation failed:" >&2
+    echo "$STATUS_RESPONSE" >&2
+    exit 1
+  fi
+
+  printf "." >&2
+done
+
+echo "" >&2
+echo "Timed out after ${MAX_WAIT}s. Check generation status manually:" >&2
+echo "  curl -s -H 'X-API-KEY: \$GAMMA_API_KEY' ${BASE_URL}/generations/${GEN_ID}" >&2
+exit 1
